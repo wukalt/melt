@@ -3,7 +3,17 @@ import sys
 from types import FunctionType
 from typing import Any
 
-import loguru
+import logging
+
+
+logger = logging.getLogger("melt")
+
+logger.setLevel(logging.DEBUG)
+
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+
+logger.addHandler(handler)
 
 
 def find_function(handlers, function_name: str) -> FunctionType:
@@ -40,7 +50,6 @@ class Melt:
         self.switches_names: list[str] = []
         self.handlers: dict[str, dict[str, Any]] = {}
 
-    @loguru.logger.catch()
     def __call__(self) -> Any:
         from_index = 0
 
@@ -62,7 +71,7 @@ class Melt:
                 try:
                     handler(*sys.argv[from_index:into])
                 except TypeError as e:
-                    loguru.logger.error(e)
+                    logger.error(e)
                 from_index += function_args_count
 
     def command(self):
