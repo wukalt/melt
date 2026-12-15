@@ -1,36 +1,19 @@
-import os
 import sys
-from types import FunctionType
-from typing import Any
-
+import os
+import inspect
 import logging
+from types import FunctionType
+from typing import Any, get_type_hints
 
 
 logger = logging.getLogger("melt")
 
-logger.setLevel(logging.DEBUG)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    logger.addHandler(handler)
 
-handler = logging.StreamHandler()
-handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
-
-logger.addHandler(handler)
-
-
-def find_function(handlers, function_name: str) -> FunctionType:
-    for handler_name in handlers:
-        if handler_name == function_name:
-            return handlers[handler_name].get("handler")
-
-    raise KeyError(function_name)
-
-
-def generate_auto_switch(switches_names, function_name: str, index: int = 1) -> str:
-    if function_name[0:index] in switches_names:
-        index += 1
-        return generate_auto_switch(switches_names, function_name, index)
-
-    switches_names.append(function_name[0:index])
-    return f"-{function_name[0:index]}"
+logger.propagate = False
 
 
 class Melt:
@@ -47,91 +30,168 @@ class Melt:
         self.description = description
         self.version = version
         self.beta = beta
+
         self.switches_names: list[str] = []
         self.handlers: dict[str, dict[str, Any]] = {}
 
-    def __call__(self) -> Any:
-        from_index = 0
+        self.debug_mode = debug_mode
 
-        if "--help" in sys.argv:
-            show_help(self)
-            sys.exit()
+        logger.setLevel(logging.DEBUG if debug_mode else logging.INFO)
 
-        for arg in sys.argv:
-            if arg in self.handlers:
-                handler = find_function(self.handlers, arg)
+    def _generate_switch(self, function_name: str) -> str:
+        for index in range(1, len(function_name) + 1):
+            short_name = function_name[:index]
 
-                function_args_count = len(handler.__annotations__)
-                into = from_index + function_args_count
+            if short_name not in self.switches_names:
+                self.switches_names.append(short_name)
+                return f"-{short_name}"
 
-                # Escape the command or switch index
-                from_index += 1
-                into += 1
-
-                try:
-                    handler(*sys.argv[from_index:into])
-                except TypeError as e:
-                    logger.error(e)
-                from_index += function_args_count
+        raise ValueError(f"Cannot generate a unique switch for {function_name}")
 
     def command(self):
         def execute(func: FunctionType):
-            self.handlers[func.__name__] = {"handler": func, "is_switch": False}
-
-            def wrapper(*args, **kwds):
-                result = func(*args, **kwds)
-                return result
-
-            return wrapper
+            self.handlers[func.__name__] = {
+                "handler": func,
+                "is_switch": False,
+            }
+            return func
 
         return execute
 
     def switch(self):
         def execute(func: FunctionType):
-            name = generate_auto_switch(self.switches_names, func.__name__)
-            self.handlers[name] = {"handler": func, "is_switch": True}
+            name = self._generate_switch(func.__name__)
 
-            def wrapper(*args, **kwds):
-                result = func(*args, **kwds)
-                return result
-
-            return wrapper
+            self.handlers[name] = {
+                "handler": func,
+                "is_switch": True,
+            }
+            return func
 
         return execute
 
+    def _convert_arguments(
+        self,
+        func: FunctionType,
+        arguments: list[str],
+    ) -> list[Any]:
 
-def show_help(melt_obj: Melt):
-    seperator = "".join("=" for _ in range(os.get_terminal_size()[0]))
+        signature = inspect.signature(func)
+        hints = get_type_hints(func)
 
-    if not melt_obj.handlers:
-        longest_length = 0
-    else:
-        longest_length = max(map(len, melt_obj.handlers))
+        parameters = list(signature.parameters.values())
 
-    print(f"{melt_obj.description}")
-    print(f"\nUsage: {melt_obj.name} [COMMANDS] [SWITCHES] ...")
-    print(seperator)
+        converted = []
 
-    commands = {
-        name: data for name, data in melt_obj.handlers.items() if not data["is_switch"]
-    }
+        for parameter, value in zip(parameters, arguments):
+            annotation = hints.get(parameter.name, str)
 
-    switches = {
-        name: data for name, data in melt_obj.handlers.items() if data["is_switch"]
-    }
+            if annotation is bool:
+                converted.append(value.lower() in ("true", "1", "yes"))
+            else:
+                converted.append(annotation(value))
 
-    print("\nCommands:")
-    for name, data in commands.items():
+        return converted
+
+    def _execute(self, name: str, arguments: list[str]) -> None:
+        data = self.handlers[name]
         handler = data["handler"]
-        print(
-            f"  {name.ljust(longest_length)} -> "
-            f"{handler.__doc__ or 'No help provided for this...'}"
-        )
 
-    print("\nSwitches:")
-    for name, data in switches.items():
-        handler = data["handler"]
-        print(
-            f"  {name.ljust(longest_length)} -> "
-            f"{handler.__doc__ or 'No help provided for this...'}"
-        )
+        try:
+            converted = self._convert_arguments(handler, arguments)
+
+            handler(*converted)
+
+        except (ValueError, TypeError) as error:
+            logger.error("%s: %s", name, error)
+
+        except Exception:
+            logger.exception("An unexpected error occurred.")
+
+    def __call__(self) -> None:
+        arguments = sys.argv[1:]
+
+        if "--help" in arguments or "-h" in arguments:
+            self.show_help()
+            return
+
+        if "--version" in arguments:
+            print(f"{self.name} {self.version}")
+            return
+
+        index = 0
+
+        while index < len(arguments):
+            arg = arguments[index]
+
+            if arg not in self.handlers:
+                logger.error("Unknown command or switch: %s", arg)
+                return
+
+            handler = self.handlers[arg]["handler"]
+
+            parameters = inspect.signature(handler).parameters
+
+            required = sum(
+                1
+                for parameter in parameters.values()
+                if parameter.default is inspect.Parameter.empty
+                and parameter.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            )
+
+            available = len(parameters)
+
+            values = arguments[index + 1 : index + 1 + available]
+
+            if len(values) < required:
+                logger.error(
+                    "Not enough arguments for '%s'. Expected at least %d.",
+                    arg,
+                    required,
+                )
+                return
+
+            self._execute(arg, values)
+
+            index += 1 + len(values)
+
+    def show_help(self) -> None:
+        width = os.get_terminal_size().columns if sys.stdout.isatty() else 80
+        separator = "=" * width
+
+        commands = {
+            name: data for name, data in self.handlers.items() if not data["is_switch"]
+        }
+
+        switches = {
+            name: data for name, data in self.handlers.items() if data["is_switch"]
+        }
+
+        print(self.description)
+        print(f"\nUsage: {self.name} [COMMANDS] [SWITCHES]")
+        print(separator)
+
+        for title, collection in (
+            ("Commands", commands),
+            ("Switches", switches),
+        ):
+            print(f"\n{title}:")
+
+            if not collection:
+                print("  No entries available.")
+                continue
+
+            longest = max(map(len, collection))
+
+            for name, data in collection.items():
+                handler = data["handler"]
+
+                doc = inspect.getdoc(handler) or "No help provided."
+
+                print(f"  {name.ljust(longest)}  {doc}")
+
+        print()
