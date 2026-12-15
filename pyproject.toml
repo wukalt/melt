@@ -19,3 +19,9 @@ dependencies = [
 
 [project.urls]
 "Homepage" = "https://github.com/wukalt/melt"
+
+[dependency-groups]
+dev = [
+    "debugpy>=1.8.22",
+    "ruff",
+]
